@@ -1,0 +1,63 @@
+name: Lakehouse integration
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lakehouse-integration-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lakehouse:
+    name: Lakehouse / JVM, Python and Go
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      UQ_IT_LOG_DIR: /tmp/unified-query-ci-logs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '11'
+          cache: maven
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.21'
+          cache-dependency-path: go/go.sum
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10
+        with:
+          python-version: '3.12'
+      - run: uv sync --locked --extra dev --extra postgres --extra hive --extra integration
+        working-directory: python
+      - name: Prepare pinned test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          mvn --batch-mode --no-transfer-progress org.apache.maven.plugins:maven-dependency-plugin:3.6.1:get -Dartifact=org.postgresql:postgresql:42.7.3 -Dtransitive=false
+          python3 -c 'import json; v=json.load(open("it-versions.json")); print(v["gravitino"]["image"]); print(v["postgresql"]["image"])' | while IFS= read -r image; do
+            docker pull "$image"
+          done
+      - name: Run self-contained Lakehouse contracts
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$UQ_IT_LOG_DIR"
+          python3 scripts/ci_lakehouse.py 2>&1 | tee "$UQ_IT_LOG_DIR/lakehouse.log"
+      - name: Upload Lakehouse logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: lakehouse-logs
+          path: |
+            /tmp/unified-query-ci-logs
+            target/surefire-reports
+          if-no-files-found: ignore

@@ -1,0 +1,131 @@
+# Connection pools
+
+Use the SDK pool manager, return borrowed connections on every path, and exhaust or close streaming iterators. Register configuration at startup and close pools at shutdown. Statistics, preloading, and leak detection are diagnostic tools, not availability guarantees.
+
+## JVM
+
+Scala/Java use HikariCP and the shared `ConnectionPools` owned by `EngineUtils`:
+
+```scala
+EngineUtils.register(MySQLEngine, mysqlConfig)
+EngineUtils.register(PostgreSQLEngine, postgresqlConfig)
+
+EngineUtils.preloadPools(Seq(
+  MySQLEngine -> mysqlConfig,
+  PostgreSQLEngine -> postgresqlConfig
+))
+```
+
+| Method | Purpose |
+| --- | --- |
+| `register` / `registerEngine` | Register or replace engine configuration |
+| `getSharedPools` | Access the shared manager |
+| `preloadPools` | Initialize specified pools |
+| `getPoolStats` / `getAllPoolStats` | Read statistics |
+| `getActiveEngines` / `hasPool` | Inspect registration |
+| `evictIdleConnections` | Evict idle connections for an engine |
+| `closePool` / `closeAllPools` | Close one or all pools |
+| `registerShutdownHook` | Register an idempotent shutdown hook |
+
+Resolvers may reuse the shared physical configuration. Do not re-register the same engine key to another target while a resolver is active.
+
+```scala
+val rows = EngineUtils.queryIterator(
+  PostgreSQLEngine,
+  "SELECT id, payload FROM events",
+  fetchSize = 1000
+)
+
+try rows.foreach(process)
+finally rows.close()
+```
+
+An iterator returns its connection only after exhaustion or close. PostgreSQL server-side cursors hold a transaction snapshot during iteration. `queryConsumeAsync` closes resources after the callback succeeds or fails.
+
+Hikari defaults are in `src/main/resources/hikari.properties`. `EngineConfig` supports read-only mode, initialization SQL, timeouts, and datasource properties. Sensitive datasource properties, including Hive truststore passwords, must not enter JDBC URLs or logs. Hive standalone JDBC is excluded from the core fat JAR.
+
+## Python
+
+Python uses engine/protocol-specific pools. Connectors default to global `ConnectionPools`, or accept an owned manager:
+
+```python
+from unified_query_api.core.connection_pools import ConnectionPools
+
+with ConnectionPools() as pools:
+    connector = MysqlConnector(mysql_config, pool_manager=pools)
+    rows, columns, duration_ms = connector.execute_query("SELECT 1")
+```
+
+The outer `ConnectionPools` context closes the manager. `BaseConnector.__exit__` does not close pools or streaming iterators, so `with connector` is not a resource shutdown boundary. Ordinary operations borrow and return connections internally. For direct borrowing:
+
+```python
+connection = pools.get_connection(engine_type, config)
+try:
+    ...
+finally:
+    pools.return_connection(engine_type, connection)
+```
+
+Do not treat a raw connection's `close()` as a generic pool return; ownership varies by protocol.
+
+Pool keys include engine, host, port, and database, with protocol, schema, authentication, or username where applicable. Different identities at the same address do not intentionally share a pool.
+
+```python
+stats = pools.get_pool_stats(
+    EngineType.POSTGRESQL,
+    host="postgresql.example.internal",
+    port=5432,
+    database="application",
+)
+all_stats = pools.get_all_pool_stats()
+```
+
+Without endpoint fields, `get_pool_stats` returns the first matching engine pool for compatibility. Pass host, port, and database for precise diagnostics.
+
+```python
+pools.add_listener(listener)
+pools.start_leak_detection(interval=10, threshold=300)
+
+try:
+    ...
+finally:
+    pools.stop_leak_detection()
+```
+
+Leak detection checks every `interval` seconds and logs borrows older than `threshold`; it does not reclaim application connections. Starting twice has no effect. Listener failures are logged without propagating.
+
+## Shutdown
+
+JVM:
+
+```scala
+EngineUtils.closeAllPools()
+```
+
+Python:
+
+```python
+from unified_query_api import close_global_pools
+
+close_global_pools()
+```
+
+Explicitly created Python managers use `close_all_pools()` or a context manager. Do not reuse a closed manager; create a new one for a new lifecycle.
+
+## Troubleshooting and validation
+
+For pool exhaustion, check unclosed iterators, slow callbacks holding connections, and excess pool keys before tuning pool size. For initialization failures, check engine, protocol, endpoint, driver, TLS, and authentication without logging credentials or complete URLs. Hive authentication never downgrades from PLAIN to NOSASL. For long-held connections, inspect Python leak events or Hikari statistics and iterator cleanup; do not mask lifecycle problems by forcibly closing connections.
+
+```bash
+# JVM pool suite
+mvn test -Dsuites=com.portofino.unifiedquery.connector.ConnectionPoolSuite
+
+# Python pool unit tests
+cd python
+uv run --extra dev pytest -q \
+  tests/unit/test_connection_pools_concurrency.py \
+  tests/unit/test_connection_pools_key.py \
+  tests/unit/test_leak_detection.py
+```
+
+Real pool behavior requires integration infrastructure. Documentation-only edits do not require rerunning container suites. See the [Scala API](../api/scala-api.md), [Python API](../api/python-api.md), and [compatibility matrix](../compatibility-matrix.md).

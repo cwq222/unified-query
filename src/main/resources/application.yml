@@ -1,0 +1,41 @@
+# Example application configuration
+# Keep real credentials in environment variables or a protected .env file.
+
+#clickhouse:
+#  host: 127.0.0.1
+#  port: 8123
+#  username: default
+#  password: DEMO_123456
+#  protocol: http
+clickhouse:
+  host: placeholder
+  port: 8123
+  username: placeholder
+  password:
+  protocol: clickhouse
+  database: default
+
+doris:
+  host: placeholder
+  port: 9030
+  username: placeholder
+  password:
+  database: test
+
+gravitino:
+  host: placeholder
+  port: 8090
+  metalake: placeholder
+  username:
+  password: ""
+
+#gravitino:
+#  host: 127.0.0.1
+#  port: 8091
+#  metalake: metalake_demo
+#  username: ""
+#  password: ""
+
+catalog:
+  url: placeholder
+  access_token: ""

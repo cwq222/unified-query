@@ -1,0 +1,285 @@
+# Unified Query Python API
+
+## Installation and configuration
+
+Python 3.12 or later is required:
+
+```bash
+cd python
+uv sync --extra dev --extra postgres --extra hive
+```
+
+Configuration classes are in `unified_query_api.core.config`; connectors are in `unified_query_api.connectors`. `QueryResourceEstimate`, `ScanEstimate`, and `PruningEstimate` are also exported from the package root.
+
+```python
+from unified_query_api.connectors.postgresql import PostgresConnector
+from unified_query_api.core.config import PostgreSQLConfig
+from unified_query_api.core.connection_pools import ConnectionPools
+```
+
+| Configuration | Environment prefix | Important fields |
+| --- | --- | --- |
+| `ClickHouseConfig` | `CLICKHOUSE_` | host, port, database, protocol |
+| `DorisConfig` | `DORIS_` | host, port, database |
+| `MySQLConfig` | `MYSQL_` | database, SSL, timeouts, TLS files |
+| `PostgreSQLConfig` | `POSTGRESQL_` | database, schema, SSL, timeouts |
+| `HiveConfig` | `HIVE_` | database, authentication, transport, TLS, fetch size |
+| `GravitinoConfig` | `GRAVITINO_` | host, port, metalake, optional Basic Auth, HTTP timeout |
+
+Construct configurations directly or use `from_env_file(path)`. Keep credentials out of examples, logs, and version control. ClickHouse protocols are `http`/`clickhouse` (usually 8123), `native`/`tcp` (9000), and `mysql` (9004). Hive authentication accepts PLAIN or NOSASL and binary or HTTP transport; the server decides how PLAIN authenticates. `ca_cert` requires `use_ssl=true`.
+
+## Kyuubi
+
+The Batch REST client accepts the Spark resource, class, configuration, and arguments; it does not depend on Spark or a particular application runtime:
+
+```python
+import os
+
+from unified_query_api import KyuubiBatchClient, KyuubiBatchRequest
+
+client = KyuubiBatchClient(
+    "https://kyuubi.example.internal",
+    username=os.environ.get("KYUUBI_USERNAME", ""),
+    password=os.environ.get("KYUUBI_PASSWORD", ""),
+)
+batch = client.submit(KyuubiBatchRequest(
+    resource="hdfs:///jobs/example.jar",
+    class_name="example.Main",
+    conf={"spark.master": "yarn"},
+    args=["--input", "hdfs:///data/input"],
+))
+```
+
+It provides `submit`, `get_batch`, `get_local_log`, and `cancel`, without automatic resubmission, polling, or `spark-submit` fallback. SQL Session supports sequential statements in a reused session; its client wait defaults to 300 seconds and can return an operation handle without canceling or resubmitting SQL. See the [Kyuubi guide](../guides/kyuubi-submission.md).
+
+## Connectors and queries
+
+```python
+import os
+
+from unified_query_api.connectors.postgresql import PostgresConnector
+from unified_query_api.core.config import PostgreSQLConfig
+
+config = PostgreSQLConfig(
+    host="postgresql.example.internal",
+    username="app_reader",
+    password=os.environ["POSTGRESQL_PASSWORD"],
+    database="application",
+    schema_name="public",
+)
+
+with ConnectionPools() as pools:
+    connector = PostgresConnector(config, pool_manager=pools)
+    rows, columns, duration_ms = connector.execute_query(
+        "SELECT id, name FROM users WHERE status = %s",
+        params=("active",),
+    )
+```
+
+| Engine | Connector |
+| --- | --- |
+| ClickHouse | `ClickHouseConnector` |
+| Doris | `DorisConnector` |
+| MySQL | `MysqlConnector` |
+| PostgreSQL | `PostgresConnector` |
+| HiveServer2 | `HiveConnector` |
+
+`BaseConnector.__exit__` does not close pools or streaming iterators. Ordinary calls borrow and return connections; manage application pools with `ConnectionPools` or `close_global_pools()`, and exhaust or close iterators.
+
+```python
+execute_query(sql, database=None, *, params=None)
+query_first(sql, database=None, *, params=None)
+query_page(sql, offset, limit, database=None, *, params=None)
+query_iterator(sql, database=None, *, params=None, fetch_size=1000)
+query_consume(sql, database=None, *, params=None, consume_row=callback)
+explain_query(sql, database=None, *, params=None)
+estimate_query(sql, database=None, *, params=None)
+execute_update(sql, database=None, *, params=None)
+```
+
+`execute_query` and `query_page` return `(rows, columns, duration_ms)`; `query_first` returns a dict or None; `query_iterator` returns a closeable iterator; `query_consume` returns None; `explain_query` returns a string; `estimate_query` returns `QueryResourceEstimate`; `execute_update` returns `(affected_rows, duration_ms)`. Iterators hold a connection and cursor or stream until exhausted or closed. Python PostgreSQL uses a regular DB-API cursor, not a server-side cursor. Hive pagination uses a bounded prefix and client slicing.
+
+```python
+estimate = connector.estimate_query(
+    "SELECT count() FROM analytics.events WHERE uid = %s",
+    params=(42,),
+)
+```
+
+Estimate models are frozen dataclasses with snake_case fields. ClickHouse and Doris are supported; MySQL, PostgreSQL, and Hive raise `NotImplementedError`. ClickHouse native and MySQL-wire parameterized estimates have real IT coverage; HTTP reuses clickhouse-connect binding. IN/EXISTS/scalar expression subqueries return safe scan topology and `RESOURCE_EXPLAIN_SKIPPED_EXECUTABLE_SUBQUERY` without continuing to indexes/ESTIMATE.
+
+MySQL, PostgreSQL, Hive, and ClickHouse MySQL wire use DB-API binding with `%s`; Quick API uses `%(name)s` dict parameters. ClickHouse native uses `%(name)s` for dicts and `%s` for list/tuple values. Escape literal percent signs as `%%` in parameterized SQL; unescaped `%` raises `ValueError`. INSERT/REPLACE without placeholders accepts batch rows or a generator; scalar tuples with `%s` bind one row.
+
+## Tables and batch writes
+
+```python
+table_exists(database, table_name) -> bool
+describe_table(database, table_name) -> list[dict]
+create_table(database, table_name, columns, order_by="id") -> None
+```
+
+```python
+columns = [
+    {"name": "id", "type": "BIGINT", "comment": "identifier"},
+    {"name": "name", "type": "VARCHAR(128)", "comment": "display name"},
+]
+```
+
+Hive supports table existence, description, and reviewed HiveQL updates but not generic `create_table` type mapping.
+
+```python
+insert_batch(
+    database,
+    table_name,
+    columns,
+    data,
+    batch_size=10000,
+    parallelism=1,
+) -> tuple[int, float]
+
+insert_ids_batch(
+    database,
+    table_name,
+    ids,
+    batch_size=1000,
+    parallelism=1,
+) -> tuple[int, float]
+
+insert_roaring_bitmap(
+    database,
+    table_name,
+    bitmap,
+    batch_size=10000,
+    parallelism=1,
+) -> tuple[int, float]
+```
+
+These methods return `(inserted_rows, duration_ms)` and require an existing table, unlike Scala's ID/bitmap helpers. Hive rejects batch insertion; ClickHouse does not guarantee rollback.
+
+## Quick API, pools, and events
+
+```python
+from unified_query_api import close_global_pools, quick_command, quick_query
+
+rows = quick_query(
+    connection_string,
+    "SELECT id FROM users WHERE status = %(status)s",
+    params={"status": "active"},
+)
+
+quick_command(connection_string, "TRUNCATE TABLE staging_users")
+close_global_pools()
+```
+
+`quick_query` returns tuples without column names. Supported schemes are `clickhouse`, `doris`, `mysql`, `postgresql`/`postgres`, and `hive`. Do not log credential-bearing connection strings. The `timeout` keyword on `quick_query`/`quick_command` is not currently propagated. The distinct connection-string `?timeout=<seconds>` controls connection timeout for MySQL, PostgreSQL, and Hive only; Hive query timeout uses `query_timeout`.
+
+```python
+from unified_query_api.core.connection_pools import (
+    close_global_pools,
+    get_global_pools,
+)
+
+pools = get_global_pools()
+pools.add_listener(listener)
+pools.start_leak_detection(interval=10, threshold=300)
+
+stats = pools.get_all_pool_stats()
+
+pools.stop_leak_detection()
+close_global_pools()
+```
+
+Connectors also offer `add_listener` and `remove_listener`. Listeners receive before/after `QueryEvent`s; their exceptions are logged without propagating. Leak detection reports overdue borrows but does not forcibly reclaim connections.
+
+## Compatibility clients
+
+`CatalogPrivilegeClient` and `PrivilegeCatalogService` are independent of `MetadataResolver`. The service combines privilege and ClickHouse metadata, caches privileges for the current identity, and does not replace underlying service authorization:
+
+```python
+from unified_query_api.connectors import CatalogPrivilegeClient, ClickHouseMetadataClient
+from unified_query_api.core.config import CatalogPrivilegeConfig
+from unified_query_api.service import PrivilegeCatalogService
+
+privilege_client = CatalogPrivilegeClient(CatalogPrivilegeConfig())
+metadata_client = ClickHouseMetadataClient(clickhouse_config)
+service = PrivilegeCatalogService(privilege_client, metadata_client)
+
+schemas_json = service.privilege_fetch_schemas()
+tables_json = service.privilege_fetch_tables("application")
+columns_json = service.privilege_fetch_columns("application", "users")
+service.clear_cache()
+```
+
+Set `CATALOG_PRIVILEGE_URL` and optionally `CATALOG_PRIVILEGE_ACCESS_TOKEN`; `cache_ttl_ms` controls expiration. Do not log the URL, token, or full response. Sanitize server messages in the returned `error` field before exposing them.
+
+Legacy `GravitinoClient` and `ClickHouseMetadataClient` retain targeted `fetch_*` methods and full metadata methods. Legacy `fetch_all_metadata` is lenient; strict fails at the first request/mapping error, while lenient returns partial results and errors. Full traversal has no count or pagination limit and may make many sequential calls and materialize large JSON; prefer targeted methods.
+
+## Metadata resolver
+
+```python
+from unified_query_api.metadata import ResolverConfig
+from unified_query_api.metadata_factory import new_resolver
+
+resolver_config = ResolverConfig.from_env()
+resolver = new_resolver(resolver_config)
+```
+
+```json
+{
+  "metadata": {
+    "mode": "GRAVITINO_THEN_DIRECT",
+    "direct": {
+      "catalog": "sales",
+      "engine": "mysql",
+      "host": "mysql.example.internal",
+      "port": 3306,
+      "username": "reader",
+      "password": "${MYSQL_PASSWORD}",
+      "database": "sales"
+    },
+    "gravitino": {
+      "connection": {
+        "host": "gravitino.example.internal",
+        "port": 8090,
+        "username": "metadata-user",
+        "password": "${GRAVITINO_PASSWORD}",
+        "httpTimeoutSeconds": 10
+      },
+      "metalake": "production"
+    }
+  }
+}
+```
+
+`${...}` is illustrative and is not expanded automatically. Inject credentials through protected configuration; `repr` hides passwords. Gravitino may use `uri` instead of host/port; URI takes precedence and rejects userinfo, query, and fragment. Per-request timeout defaults to 10 seconds.
+
+`DIRECT_ONLY` requires direct configuration, `GRAVITINO_ONLY` requires a Gravitino connection and metalake, and `GRAVITINO_THEN_DIRECT` requires both. Missing or unknown fields fail with `INVALID_CONFIG` before creating resources. Resolver-only mappings reject unrelated root sections; full application mappings use `ResolverConfig.from_application_mapping`. Logical catalogs accept ASCII letters, digits, `_`, `-`, `.`, and `$`, not whitespace or controls.
+
+Hive direct supports PLAIN/NOSASL authentication, binary/http transport, HTTP path, and integer-second connection/operation timeouts, with legacy timeout field compatibility. It does not expose CA files, certificate verification, or truststores in resolver configuration. MySQL and Doris enumerate all identity-visible databases; PostgreSQL enumerates visible schemas in its configured database. Instance/database names are compatibility aliases.
+
+```python
+resolver.list_catalogs()
+resolver.list_schemas(catalog)
+resolver.list_schemas(catalog, include_system_schemas=False)
+resolver.list_database_privileges(catalog)
+resolver.list_tables(catalog, schema)
+resolver.load_table(catalog, schema, table)
+resolver.list_columns(catalog, schema, table)
+resolver.get_catalog_properties(catalog)
+resolver.list_partitions(catalog, schema, table, max_partitions)
+resolver.close()
+```
+
+`list_schemas` includes source-visible system schemas by default; `False` filters them. Lakehouse generic and Iceberg return visible namespaces without database-system filtering and require `GRAVITINO_ONLY` because no direct provider exists. `list_database_privileges` returns six `bool | None` fields: ClickHouse direct fills determinable rights, Doris fills four read/write rights with creation rights unknown, and Gravitino returns unknown native privileges as JSON `null`. Distributed capability also requires cluster visibility, engine permission, and global REMOTE permission.
+
+Each `MetadataResult` includes data, source (`GRAVITINO` or `JDBC`), fallback, and sanitized fallback reason. Only supported transient classes fall back; cancellation and certificate errors fail closed. Catalog properties filter credentials and credential-bearing URLs. See the [compatibility matrix](../compatibility-matrix.md).
+
+Gravitino `load_table` projects partition source columns into `partition_keys`/`is_partition_key` and recursively maps structured type objects to strings; malformed types return `MAPPING` with field context. Successful responses are limited to 10 MiB and nested types to 64 levels. Nonzero body codes preserve sanitized server details. Only Gravitino supports `list_partitions`, with a positive maximum and no direct fallback. Safe table properties populate storage format and location; Generic Lakehouse supports Lance (`format=lance`) and Iceberg projects representable source columns.
+
+`GRAVITINO_ONLY.list_catalogs` returns visible catalogs; Gravitino-then-direct returns the one bound catalog. A missing catalog after successful Gravitino access returns `NOT_FOUND`, not fallback. Direct ClickHouse defaults to native TCP 9000. Direct catalogs expose `RELATIONAL`, canonical provider, engine, database, and transport properties. On ClickHouse 23.3, unsupported `SHOW FULL COLUMNS` falls back to `system.columns`, while unsupported `CHECK GRANT` leaves privileges unknown; system-table failures are reported.
+
+## Errors and references
+
+The package exports `UnifiedQueryError`, `QueryExecutionError`, `ConnectionPoolExhaustedError`, and `PoolClosedError`. Metadata uses `MetadataProviderError` and `ErrorClass`; handle classifications rather than depending on full strings, and do not expose exceptions containing business SQL to external users.
+
+See the [Python README](../../python/README.md), [user guide](../python-user-guide.md), [test guide](../python-tests-guide.md), and [compatibility matrix](../compatibility-matrix.md).
