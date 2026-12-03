@@ -2,6 +2,25 @@
 
 Use the SDK pool manager, return borrowed connections on every path, and exhaust or close streaming iterators. Register configuration at startup and close pools at shutdown. Statistics, preloading, and leak detection are diagnostic tools, not availability guarantees.
 
+## Doris FE connection failover
+
+Doris `host` accepts an ordered, comma-separated list of Frontend (FE) addresses in Scala/Java, Python, and Go direct metadata configuration:
+
+```yaml
+doris:
+  host: "fe-a.example.internal,fe-b.example.internal,fe-c.example.internal:9031"
+  port: 9030
+  database: analytics
+```
+
+Each address uses the configured `port` unless it includes its own port. Bracket IPv6 addresses when supplying a port, for example `[2001:db8::1]:9030`; a bare IPv6 address uses the configured port. Whitespace around addresses is ignored. Empty addresses, invalid ports, URLs, and embedded credentials are rejected. All addresses share the configured credentials and initial database.
+
+For connections obtained through SDK-managed pools and metadata factories, FE selection happens only when opening a physical connection. The SDK tries addresses in order and proceeds to the next address only after a communication failure. Authentication, authorization, and missing-database errors are returned immediately. Each new connection starts from the first address. Multiple addresses use a 10-second driver connection timeout per address; this is not an overall request or handshake deadline. Go also honors the connection context's cancellation and deadline. Existing plain single-host configurations retain their connection behavior.
+
+For these SDK-managed connections, failures after SQL execution starts are returned to the caller. The SDK does not replay failed SQL or migrate transactions or session state between FEs. Pool replacement creates a new session. Go retains `database/sql`'s existing safe handling of connections reported unusable before execution.
+
+On the JVM, passing `DorisConfig.jdbcUrl` directly to `DriverManager` or a caller-managed pool follows [Connector/J's native multi-host behavior](https://github.com/mysql/mysql-connector-j/blob/8.4.0/src/main/user-impl/java/com/mysql/cj/jdbc/ha/FailoverConnectionProxy.java). Connector/J 8.4.0 may try another FE if the initial connection to the first FE raises `SQLException`, and may switch the underlying connection after a communication error on an established connection while synchronizing selected session settings. The driver's error and session semantics apply to these connections; a connection switch does not imply automatic replay of the failed SQL.
+
 ## JVM
 
 Scala/Java use HikariCP and the shared `ConnectionPools` owned by `EngineUtils`:
