@@ -19,7 +19,7 @@ def test_doris_query_iterator_returns_ordered_tuple_rows(doris_conn):
 
 def test_doris_query_iterator_exposes_columns_for_zero_rows(doris_conn):
     with doris_conn.query_iterator(
-        "SELECT CAST(1 AS BIGINT) AS id, CAST('x' AS VARCHAR(8)) AS name WHERE 1 = 0",
+        "SELECT id, name FROM (SELECT CAST(1 AS BIGINT) AS id, CAST('x' AS VARCHAR(8)) AS name) AS t WHERE 1 = 0",
         row_mode="tuple",
     ) as iterator:
         columns = iterator.columns
@@ -41,7 +41,9 @@ def test_doris_tuple_mode_early_exit_releases_connection(doris_endpoint):
         pools,
     )
     try:
-        with connector.query_iterator("SELECT 1 AS id UNION ALL SELECT 2", row_mode="tuple") as iterator:
+        with connector.query_iterator(
+            "SELECT id FROM (SELECT 1 AS id UNION ALL SELECT 2) AS merged ORDER BY id", row_mode="tuple"
+        ) as iterator:
             assert next(iterator) == (1,)
         # Early exit must release the connection so the size-1 pool stays usable.
         assert connector.query_first("SELECT 9 AS id") == {"id": 9}

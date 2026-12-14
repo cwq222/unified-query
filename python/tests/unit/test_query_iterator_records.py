@@ -9,15 +9,18 @@ from unified_query.core.connection_pools import EngineType
 
 
 class _FakeCursor:
-    def __init__(self, rows, description):
+    def __init__(self, rows, description, connector):
         self._rows = rows
         self._index = 0
         self.description = description
+        self._connector = connector
         self.arraysize = 0
         self.closed = False
 
     def execute(self, sql, params=None, **kwargs):
-        return None
+        self._connector.executes += 1
+        if self._connector.fail_execute:
+            raise RuntimeError("execute failed")
 
     def fetchone(self):
         if self._index >= len(self._rows):
@@ -31,13 +34,14 @@ class _FakeCursor:
 
 
 class _FakeConn:
-    def __init__(self, rows, description):
+    def __init__(self, rows, description, connector):
         self._rows = rows
         self._description = description
+        self._connector = connector
         self.cursors = []
 
     def cursor(self, dictionary=False):
-        cursor = _FakeCursor(self._rows, self._description)
+        cursor = _FakeCursor(self._rows, self._description, self._connector)
         self.cursors.append((dictionary, cursor))
         return cursor
 
@@ -47,18 +51,24 @@ class _FakeConnector:
     _is_native = False
     _dbapi_dialect = "mysql"
 
-    def __init__(self, rows, description, *, dbapi_dialect="mysql"):
+    def __init__(self, rows, description, *, dbapi_dialect="mysql", fail_execute=False):
         self.rows = rows
         self.description = description
         self._dbapi_dialect = dbapi_dialect
+        self.fail_execute = fail_execute
         self.config = SimpleNamespace(query_timeout=0)
         self.returned = []
         self.events = []
+        self.borrows = 0
+        self.returns = 0
+        self.executes = 0
 
     def get_connection(self):
-        return _FakeConn(self.rows, self.description)
+        self.borrows += 1
+        return _FakeConn(self.rows, self.description, self)
 
     def return_connection(self, conn):
+        self.returns += 1
         self.returned.append(conn)
 
     def _build_event_base(self, phase, sql, database):
@@ -214,10 +224,49 @@ def test_early_exit_returns_connection():
     assert connector.returned[0].cursors[0][1].closed is True
 
 
+def test_columns_after_close_does_not_start_or_execute():
+    connector = _FakeConnector([(1,)], [("a", 3)])
+    iterator = _QueryIterator(connector, "SELECT 1", None, None, 1000, "tuple")
+    iterator.close()
+    assert (connector.borrows, connector.executes, connector.returns) == (0, 0, 0)
+    with pytest.raises(RuntimeError, match="column metadata"):
+        iterator.columns
+    assert (connector.borrows, connector.executes, connector.returns) == (0, 0, 0)
+
+
+def test_columns_after_failed_start_does_not_retry():
+    connector = _FakeConnector([(1,)], [("a", 3)], fail_execute=True)
+    iterator = _QueryIterator(connector, "SELECT 1", None, None, 1000, "tuple")
+    with pytest.raises(RuntimeError):
+        iterator.columns
+    counts = (connector.borrows, connector.executes, connector.returns)
+    assert counts == (1, 1, 1)
+    with pytest.raises(RuntimeError, match="column metadata"):
+        iterator.columns
+    assert (connector.borrows, connector.executes, connector.returns) == counts
+
+
+def test_columns_after_successful_close_returns_cached_metadata():
+    connector = _FakeConnector([(1, 2)], [("a", 3), ("b", 3)])
+    iterator = _QueryIterator(connector, "SELECT 1", None, None, 1000, "tuple")
+    assert [column.name for column in iterator.columns] == ["a", "b"]
+    assert list(iterator) == [(1, 2)]
+    counts = (connector.borrows, connector.executes, connector.returns)
+    assert [column.name for column in iterator.columns] == ["a", "b"]
+    assert (connector.borrows, connector.executes, connector.returns) == counts
+
+
+def test_hive_columns_preserve_dots_while_dict_keys_strip_prefix():
+    connector = _FakeConnector([("v1", "v2")], [("db.t.a", 3), ("x.y", 3)], dbapi_dialect="hive")
+    iterator = _QueryIterator(connector, "SELECT a, x FROM t", None, None, 1000)  # dict mode
+    assert [column.name for column in iterator.columns] == ["db.t.a", "x.y"]
+    assert next(iterator) == {"a": "v1", "y": "v2"}
+
+
 def test_hive_tuple_mode_returns_positional_tuples():
     connector = _FakeConnector([(1, 2)], [("db.t.a", 3), ("db.t.b", 3)], dbapi_dialect="hive")
     iterator = _QueryIterator(connector, "SELECT a, b FROM t", None, None, 1000, "tuple")
-    assert [column.name for column in iterator.columns] == ["a", "b"]  # qualified prefix stripped
+    assert [column.name for column in iterator.columns] == ["db.t.a", "db.t.b"]
     assert list(iterator) == [(1, 2)]
 
 
